@@ -1,0 +1,157 @@
+# docker-compose.yml — KraftPilot CLI integration test environment.
+#
+# Topology
+# ────────
+#   zookeeper   – single-node ZK ensemble (port 2181)
+#   kafka       – "clean" broker; no intentional misconfigurations (port 9092)
+#   kafka-bad   – "dirty" broker with deliberate config drift to exercise rules:
+#                   • KAFKA_LOG_MESSAGE_FORMAT_VERSION=2.8
+#                     → triggers rule: log-message-format-version-present (WARNING)
+#                   • KAFKA_ZOOKEEPER_CONNECTION_TIMEOUT_MS=6000
+#                     → triggers rule: zk-timeout-configs-flagged (INFO)
+#
+# JBOD offline-dir simulation (jbod-failure rule) requires the broker process
+# to report a directory as offline via DescribeLogDirs. Achieving this reliably
+# inside Docker requires kernel-level mount manipulation (e.g. bind-mounting an
+# inaccessible path into log.dirs). This is left as a manual / CI-extended
+# scenario and is documented in testing-strategy.md §Scenario 4. It is NOT
+# attempted here so that the compose file works on any Docker host without
+# privilege escalation.
+#
+# Usage (manual):
+#   docker compose up -d --wait
+#   ./scripts/inttest.sh
+#   docker compose down
+
+services:
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # ZooKeeper - Clean
+  # ──────────────────────────────────────────────────────────────────────────
+  zookeeper-clean:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: kp_zookeeper_clean
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      # Disable Confluent telemetry — no outbound calls from test infra.
+      KAFKA_OPTS: "-Dconfluent.support.metrics.enable=false"
+    ports:
+      - "2181:2181"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/commands/ruok || exit 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+      start_period: 10s
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # ZooKeeper - Dirty
+  # ──────────────────────────────────────────────────────────────────────────
+  zookeeper-dirty:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: kp_zookeeper_dirty
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2182
+      ZOOKEEPER_TICK_TIME: 2000
+      # Disable Confluent telemetry — no outbound calls from test infra.
+      KAFKA_OPTS: "-Dconfluent.support.metrics.enable=false"
+    ports:
+      - "2182:2182"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/commands/ruok || exit 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+      start_period: 10s
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # kafka — clean broker (no deliberate misconfigurations)
+  # ──────────────────────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: kp_kafka_clean
+    depends_on:
+      zookeeper-clean:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper-clean:2181"
+      # See decision in decisions-and-open-questions.md [2026-06-30] regarding multi-listener config.
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092"
+      # Advertise on localhost so the CLI (running on the Docker host) can reach
+      # the broker via the mapped port.
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka:29092,EXTERNAL://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Set IBP to match the broker image version.  Both brokers must agree to
+      # avoid triggering the ibp-mismatch BLOCKER rule in the dirty-broker scan.
+      KAFKA_INTER_BROKER_PROTOCOL_VERSION: "3.6"
+      # Disable Confluent support metrics — no outbound calls.
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: "false"
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test:
+        - "CMD"
+        - "kafka-topics"
+        - "--bootstrap-server"
+        - "localhost:29092"
+        - "--list"
+      interval: 5s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # kafka-bad — dirty broker with deliberate config drift
+  #
+  # Rules expected to fire against this broker's dump:
+  #   WARNING  log-message-format-version-present  (KAFKA_LOG_MESSAGE_FORMAT_VERSION)
+  #   INFO     zk-timeout-configs-flagged           (KAFKA_ZOOKEEPER_CONNECTION_TIMEOUT_MS)
+  #
+  # Rules expected NOT to fire (kafka-bad is still CP 7.6 / Kafka 3.6.x):
+  #   version-floor    → PASS  (version ≥ 3.6.0)
+  #   ibp-mismatch     → PASS  (same IBP as kafka; see note above)
+  # ──────────────────────────────────────────────────────────────────────────
+  kafka-bad:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: kp_kafka_dirty
+    depends_on:
+      zookeeper-dirty:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 2
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper-dirty:2182"
+      # See decision in decisions-and-open-questions.md [2026-06-30] regarding multi-listener config.
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29093,EXTERNAL://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-bad:29093,EXTERNAL://localhost:9093"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # ── intentional misconfigurations ──────────────────────────────────
+      # Triggers: log-message-format-version-present (WARNING)
+      KAFKA_LOG_MESSAGE_FORMAT_VERSION: "2.8"
+      # Triggers: zk-timeout-configs-flagged (INFO)
+      KAFKA_ZOOKEEPER_CONNECTION_TIMEOUT_MS: "6000"
+      # ───────────────────────────────────────────────────────────────────
+      # Keep IBP consistent with the clean broker so ibp-mismatch does not
+      # fire — we test one rule at a time.
+      KAFKA_INTER_BROKER_PROTOCOL_VERSION: "3.6"
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: "false"
+    ports:
+      - "9093:9093"
+    healthcheck:
+      test:
+        - "CMD"
+        - "kafka-topics"
+        - "--bootstrap-server"
+        - "localhost:29093"
+        - "--list"
+      interval: 5s
+      timeout: 10s
+      retries: 10
+      start_period: 20s

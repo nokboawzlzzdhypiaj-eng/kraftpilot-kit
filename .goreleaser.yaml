@@ -1,0 +1,30 @@
+version: 2
+project_name: kraftpilot-cli
+
+builds:
+  - id: kraftpilot
+    main: ./cmd/kraftpilot-cli
+    binary: kraftpilot
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - format: tar.gz
+    format_overrides:
+      - goos: windows
+        format: zip
+
+checksum:
+  name_template: 'checksums.txt'
+  algorithm: sha256
+release:
+  header: |
+    Pre-built binaries are available below for Linux and macOS.
+    Download the binary for your platform, verify the checksum,
+    and run it — no Go installation required.
